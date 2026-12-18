@@ -35,7 +35,21 @@ fn open(file: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn open(file: &Path) -> Result<()> {
+    let status = std::process::Command::new("open").arg(file).status()?;
+    ensure!(status.success(), "无法打开浏览器，请手动打开 {}", file.display());
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open(file: &Path) -> Result<()> {
+    let status = std::process::Command::new("xdg-open").arg(file).status()?;
+    ensure!(status.success(), "无法打开浏览器，请使用 --no-open 导出后手动打开 {}", file.display());
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn open(_file: &Path) -> Result<()> {
     anyhow::bail!("请使用 --no-open 导出后在浏览器中打开")
 }

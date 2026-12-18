@@ -174,12 +174,21 @@ pub struct TopClient {
 }
 impl TopClient {
     pub fn new(credentials: Credentials) -> Result<Self> {
-        let client = Client::builder()
-            .no_proxy()
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(Duration::from_secs(180))
-            .build()?;
+            .timeout(Duration::from_secs(180));
+        if let Ok(proxy_url) = std::env::var("XJCODE_PROXY")
+            && !proxy_url.trim().is_empty()
+        {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy_url.trim())
+                    .map_err(|_| anyhow::anyhow!("XJCODE_PROXY 地址格式无效"))?,
+            );
+        } else {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
         Ok(Self {
             client,
             credentials,

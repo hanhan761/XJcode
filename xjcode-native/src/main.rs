@@ -3,13 +3,24 @@ use std::{
     ffi::OsString,
     io::{self, Write},
     path::Path,
-    time::Duration,
 };
+#[cfg(windows)]
+use std::time::Duration;
 use xjcode_native::{
     api::TopClient,
     auth,
     setup::{self, Settings},
 };
+
+#[cfg(windows)]
+const ENGINE_BIN: &str = "xjcode-engine.exe";
+#[cfg(not(windows))]
+const ENGINE_BIN: &str = "xjcode-engine";
+
+#[cfg(windows)]
+const LOGIN_BIN: &str = "xjcode-login.exe";
+#[cfg(not(windows))]
+const LOGIN_BIN: &str = "xjcode-login";
 
 #[tokio::main]
 async fn main() {
@@ -115,7 +126,11 @@ async fn run() -> Result<()> {
         "logout" => {
             ensure!(args.len() == 1, "用法：xjcode logout");
             if custom {
-                std::fs::remove_file(home.join("custom-api.dpapi"))?;
+                match std::fs::remove_file(home.join(xjcode_native::provider::CUSTOM_API_FILE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             } else {
                 auth::logout_at(&home)?;
             }
@@ -198,8 +213,8 @@ async fn run() -> Result<()> {
         }
         _ => {}
     }
-    let exe = std::env::current_exe()?.with_file_name("xjcode-engine.exe");
-    ensure!(exe.is_file(), "缺少 xjcode-engine.exe，请安装完整发行包");
+    let exe = std::env::current_exe()?.with_file_name(ENGINE_BIN);
+    ensure!(exe.is_file(), "缺少 {ENGINE_BIN}，请安装完整发行包");
     let is_help = args.iter().any(|a| a == "--help" || a == "-h");
     let mut cmd = std::process::Command::new(exe);
     cmd.env("CODEX_HOME", &home)
@@ -231,7 +246,6 @@ async fn run() -> Result<()> {
             }
         }
     }
-    #[cfg(windows)]
     if !is_help { configure_python_environment(&mut cmd); }
     if !is_help && custom {
         xjcode_native::provider::load(&home)?;
@@ -403,16 +417,16 @@ async fn doctor(home: &Path, options: xjcode_native::doctor::Options) -> Result<
         env!("CARGO_PKG_VERSION"),
         home.display()
     );
-    for binary in ["xjcode-engine.exe", "xjcode-login.exe"] {
-        println!(
-            "{}：{}",
-            binary,
-            if std::env::current_exe()?.with_file_name(binary).is_file() {
-                "存在"
-            } else {
-                "缺失"
-            }
-        );
+    for binary in [ENGINE_BIN, LOGIN_BIN] {
+        let present = std::env::current_exe()?.with_file_name(binary).is_file();
+        let status = if present {
+            "存在"
+        } else if cfg!(not(windows)) && binary == LOGIN_BIN {
+            "未安装（Unix 端支持终端 AK/SK 登录）"
+        } else {
+            "缺失"
+        };
+        println!("{binary}：{status}");
     }
     let credentials = auth::load_at(home)?;
     let settings = setup::load(home)?;
@@ -444,13 +458,31 @@ async fn doctor(home: &Path, options: xjcode_native::doctor::Options) -> Result<
     }
     Ok(())
 }
+#[cfg(not(windows))]
+fn configure_python_environment(cmd: &mut std::process::Command) {
+    cmd.env("PYTHONUNBUFFERED", "1");
+    if std::env::var_os("XJCODE_PYTHON").is_none() {
+        for candidate in ["python3", "python"] {
+            if let Ok(out) = std::process::Command::new("which").arg(candidate).output()
+                && out.status.success()
+            {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !path.is_empty() {
+                    cmd.env("XJCODE_PYTHON", path);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn browser_login() -> Result<auth::Credentials> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let nonce = uuid::Uuid::new_v4().to_string();
     let pipe = format!(r"\\.\pipe\xjcode-login-{nonce}");
     let mut server = xjcode_native::ipc::private_pipe(&pipe)?;
-    let executable = std::env::current_exe()?.with_file_name("xjcode-login.exe");
+    let executable = std::env::current_exe()?.with_file_name(LOGIN_BIN);
     ensure!(executable.is_file(), "缺少登录组件，请安装完整发行包");
     let profile = tempfile::Builder::new().prefix("xjcode-login-").tempdir()?;
     let mut child = tokio::process::Command::new(executable)
@@ -525,8 +557,127 @@ async fn browser_login() -> Result<auth::Credentials> {
     result
 }
 #[cfg(not(windows))]
+fn read_hidden_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    struct RestoreEcho;
+    impl Drop for RestoreEcho {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+    let status = std::process::Command::new("stty")
+        .arg("-echo")
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .context("无法调用 stty 隐藏输入，请改用环境变量传入凭据")?;
+    ensure!(status.success(), "无法隐藏输入，请改用环境变量传入凭据");
+    let _restore = RestoreEcho;
+    let mut raw = String::new();
+    let n = io::stdin().read_line(&mut raw)?;
+    println!();
+    if n == 0 {
+        zeroize::Zeroize::zeroize(&mut raw);
+        bail!("登录已取消");
+    }
+    let val = raw.trim().to_owned();
+    zeroize::Zeroize::zeroize(&mut raw);
+    Ok(val)
+}
+
+#[cfg(not(windows))]
+fn extract_csrf_from_cookie(cookie: &str) -> Option<String> {
+    cookie.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("x-csrf-token") && !v.trim().is_empty() {
+            Some(v.trim().to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(not(windows))]
 async fn browser_login() -> Result<auth::Credentials> {
-    bail!("第一版仅支持 Windows")
+    use std::io::IsTerminal;
+    let (access_key, secret) = if let Some(cookie) =
+        std::env::var("XJCODE_COOKIE").ok().filter(|s| !s.trim().is_empty())
+    {
+        let cookie = cookie.trim().to_owned();
+        let csrf = std::env::var("XJCODE_CSRF")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned())
+            .or_else(|| extract_csrf_from_cookie(&cookie))
+            .context("未在 XJCODE_COOKIE 中找到 x-csrf-token，请同时设置 XJCODE_CSRF")?;
+        let session = auth::WebSession {
+            iam_cookie: cookie.clone(),
+            aigw_cookie: cookie,
+            csrf,
+        };
+        (auth::WEB_SESSION.to_owned(), serde_json::to_string(&session)?)
+    } else if let (Some(ak), Some(sk)) = (
+        std::env::var("XJCODE_ACCESS_KEY").ok().filter(|s| !s.trim().is_empty()),
+        std::env::var("XJCODE_SECRET_KEY").ok().filter(|s| !s.trim().is_empty()),
+    ) {
+        (ak.trim().to_owned(), sk.trim().to_owned())
+    } else {
+        ensure!(
+            io::stdin().is_terminal(),
+            "非交互终端请设置 XJCODE_COOKIE（推荐）或 XJCODE_ACCESS_KEY/XJCODE_SECRET_KEY 环境变量后再运行 xjcode login"
+        );
+        let mode = select(
+            "登录方式",
+            &[
+                "浏览器会话 Cookie（推荐，仅走 HTTPS 443，兼容 SSL VPN）".into(),
+                "Access Key / Secret Key（需直连校园网 30040 端口）".into(),
+            ],
+        )?;
+        if mode == 0 {
+            println!("请在浏览器中登录 https://ai.xjtu.edu.cn，打开开发者工具（Network）复制任意 /api/ 请求头中的 Cookie 值。");
+            println!("若在校外使用代理/VPN，请先设置环境变量 XJCODE_PROXY=http://127.0.0.1:8888。");
+            let cookie = read_hidden_line("Cookie（隐藏输入）：")?;
+            let csrf = match extract_csrf_from_cookie(&cookie) {
+                Some(v) => v,
+                None => read_hidden_line("x-csrf-token（隐藏输入）：")?,
+            };
+            let session = auth::WebSession {
+                iam_cookie: cookie.clone(),
+                aigw_cookie: cookie,
+                csrf,
+            };
+            (auth::WEB_SESSION.to_owned(), serde_json::to_string(&session)?)
+        } else {
+            println!("请在浏览器中登录交晓智（https://ai.xjtu.edu.cn），在个人设置/访问密钥中复制 Access Key 与 Secret Key。");
+            print!("Access Key：");
+            io::stdout().flush()?;
+            let mut ak = String::new();
+            ensure!(io::stdin().read_line(&mut ak)? > 0, "登录已取消");
+            let ak = ak.trim().to_owned();
+            let sk = read_hidden_line("Secret Key（隐藏输入）：")?;
+            (ak, sk)
+        }
+    };
+    let probe = auth::Credentials {
+        access_key: access_key.clone(),
+        secret: secret.clone(),
+        account_id: "pending".into(),
+    };
+    let client = TopClient::new(probe)?;
+    let account_id = client
+        .identity()
+        .await
+        .context("无法验证交晓智凭据，请检查凭据及校园网络/XJCODE_PROXY 连接")?;
+    let credentials = auth::Credentials {
+        access_key,
+        secret,
+        account_id,
+    };
+    credentials.validate()?;
+    Ok(credentials)
 }
 
 async fn api_probe(p: &xjcode_native::provider::ApiProfile) -> Result<()> {

@@ -1,6 +1,10 @@
 use crate::updates;
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(windows)]
 use serde_json::{Value, json};
+#[cfg(not(windows))]
+use serde_json::Value;
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -82,12 +86,14 @@ fn portable_path(path: &Path) -> PathBuf {
         PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
     }
 }
+#[cfg(windows)]
 fn powershell() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("SystemRoot").context("找不到 Windows 目录")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
     )
 }
+#[cfg(windows)]
 fn job(dir: &Path, value: &Value) -> Result<()> {
     std::fs::write(
         dir.join("manage-xjcode.ps1"),
@@ -96,6 +102,7 @@ fn job(dir: &Path, value: &Value) -> Result<()> {
     std::fs::write(dir.join("request.json"), serde_json::to_vec(value)?)?;
     Ok(())
 }
+#[cfg(windows)]
 fn command(dir: &Path) -> Result<std::process::Command> {
     let mut c = std::process::Command::new(powershell()?);
     c.args([
@@ -110,13 +117,11 @@ fn command(dir: &Path) -> Result<std::process::Command> {
     .arg(dir.join("manage-xjcode.ps1"))
     .arg("-JobFile")
     .arg(dir.join("request.json"));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x08000000);
-    }
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x08000000);
     Ok(c)
 }
+#[cfg(windows)]
 fn deferred(dir: tempfile::TempDir, value: Value) -> Result<()> {
     let dir = dir.keep();
     job(&dir, &value)?;
@@ -149,6 +154,12 @@ pub async fn update(home: &Path, args: &[OsString]) -> Result<()> {
         println!("运行 xjcode update 安装新版。");
         return Ok(());
     }
+    #[cfg(not(windows))]
+    {
+        bail!("Linux/macOS 暂不支持自动覆盖更新，请拉取最新源码后运行 ./scripts/build-xjcode.sh 重新构建。");
+    }
+    #[cfg(windows)]
+    {
     let install = installation()?;
     let dir = tempfile::Builder::new()
         .prefix("xjcode-maintenance-")
@@ -238,7 +249,9 @@ pub async fn update(home: &Path, args: &[OsString]) -> Result<()> {
     }
     println!("XJCode 已更新到 {}，请重新启动已有会话。", latest.version);
     Ok(())
+    }
 }
+#[cfg(windows)]
 pub fn uninstall(home: &Path, args: &[OsString]) -> Result<()> {
     let mut yes = false;
     let mut purge = false;
@@ -274,4 +287,64 @@ pub fn uninstall(home: &Path, args: &[OsString]) -> Result<()> {
             .tempdir()?,
         value,
     )
+}
+
+#[cfg(not(windows))]
+pub fn uninstall(home: &Path, args: &[OsString]) -> Result<()> {
+    let mut yes = false;
+    let mut purge = false;
+    for a in args {
+        match a.to_str() {
+            Some("--yes") => yes = true,
+            Some("--purge") => purge = true,
+            _ => bail!("用法：xjcode uninstall [--purge] [--yes]"),
+        }
+    }
+    let exe = std::env::current_exe()?;
+    println!(
+        "当前程序：{}\n个人数据：{}",
+        exe.display(),
+        if purge {
+            format!("将清除 {}", home.display())
+        } else {
+            "保留".into()
+        }
+    );
+    if purge {
+        ensure!(home.is_absolute() && home.parent().is_some(), "拒绝清除无效路径");
+        let user_home = std::env::var_os("HOME").map(PathBuf::from);
+        ensure!(
+            user_home.as_deref() != Some(home)
+                && !home.components().any(|c| c.as_os_str() == ".codex"),
+            "拒绝清除非独立 XJCode 数据目录"
+        );
+        if home.exists() {
+            let meta = std::fs::symlink_metadata(home)?;
+            ensure!(!meta.file_type().is_symlink(), "拒绝清除符号链接目录");
+            let is_default_name = home.file_name().is_some_and(|n| n == ".xjcode");
+            let owner_ok = std::fs::read(home.join(".xjcode-data-owner"))
+                .is_ok_and(|b| b == b"XJCode data v1");
+            ensure!(
+                is_default_name || owner_ok,
+                "目录缺少 XJCode 归属标记 (.xjcode-data-owner)，拒绝递归删除"
+            );
+        }
+        if !yes {
+            ensure!(io::stdin().is_terminal(), "无交互卸载须显式指定 --yes");
+            print!("确认清除个人数据目录？输入 yes：");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            ensure!(line.trim() == "yes", "已取消卸载");
+        }
+        if home.exists() {
+            std::fs::remove_dir_all(home)?;
+        }
+        println!("已清除个人数据目录：{}", home.display());
+    }
+    println!(
+        "请手动删除可执行文件及同目录的 xjcode-engine：{}",
+        exe.display()
+    );
+    Ok(())
 }
