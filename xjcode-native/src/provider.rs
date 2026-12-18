@@ -117,11 +117,21 @@ pub fn active(home: &Path) -> Result<String> {
 pub fn is_custom(home: &Path) -> Result<bool> {
     Ok(active(home)? == "custom")
 }
+#[cfg(windows)]
+pub const CUSTOM_API_FILE: &str = "custom-api.dpapi";
+#[cfg(not(windows))]
+pub const CUSTOM_API_FILE: &str = "custom-api.json";
+
 pub fn load(home: &Path) -> Result<ApiProfile> {
-    let bytes = std::fs::read(home.join("custom-api.dpapi"))
+    let mut bytes = std::fs::read(home.join(CUSTOM_API_FILE))
         .context("尚未配置备用 API，请运行 xjcode login --api")?;
-    ensure!(bytes.len() < 65536, "API 配置大小异常");
-    let mut plain = auth::unprotect(&bytes)?;
+    if bytes.len() >= 65536 {
+        bytes.zeroize();
+        bail!("API 配置大小异常");
+    }
+    let plain = auth::unprotect(&bytes);
+    bytes.zeroize();
+    let mut plain = plain?;
     let parsed = serde_json::from_slice::<ApiProfile>(&plain);
     plain.zeroize();
     let p = parsed.context("API 配置损坏，请重新配置")?;
@@ -133,7 +143,10 @@ pub fn save(home: &Path, p: &ApiProfile) -> Result<()> {
     let mut plain = serde_json::to_vec(p)?;
     let encrypted = auth::protect(&plain);
     plain.zeroize();
-    auth::atomic_write(&home.join("custom-api.dpapi"), &encrypted?)
+    let mut encrypted = encrypted?;
+    let res = auth::atomic_write_secret(&home.join(CUSTOM_API_FILE), &encrypted);
+    encrypted.zeroize();
+    res
 }
 pub fn select(home: &Path, id: &str) -> Result<()> {
     ensure!(matches!(id, "xjtu" | "custom"), "未知服务入口");
@@ -246,9 +259,44 @@ fn secret() -> Result<String> {
     println!();
     Ok(s.trim().into())
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn secret() -> Result<String> {
-    bail!("仅支持 Windows")
+    ensure!(
+        io::stdin().is_terminal(),
+        "非终端输入须显式指定 --key-stdin"
+    );
+    print!("API Token（隐藏输入）：");
+    io::stdout().flush()?;
+    struct RestoreEcho;
+    impl Drop for RestoreEcho {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+    let status = std::process::Command::new("stty")
+        .arg("-echo")
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .context("无法调用 stty 隐藏 Token 输入")?;
+    ensure!(status.success(), "无法隐藏 Token 输入");
+    let _restore = RestoreEcho;
+    let mut s = String::new();
+    let n = io::stdin().read_line(&mut s)?;
+    println!();
+    if n == 0 {
+        s.zeroize();
+        bail!("配置已取消");
+    }
+    let out = s.trim().to_owned();
+    s.zeroize();
+    Ok(out)
+}
+#[cfg(not(any(windows, unix)))]
+fn secret() -> Result<String> {
+    bail!("当前平台暂不支持交互式隐藏输入，请使用 --key-stdin")
 }
 pub fn wizard(home: &Path, args: &[std::ffi::OsString]) -> Result<()> {
     let mut base = None;
@@ -448,8 +496,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = profile();
         save(d.path(), &p).unwrap();
-        let raw = std::fs::read(d.path().join("custom-api.dpapi")).unwrap();
-        assert!(!String::from_utf8_lossy(&raw).contains("fixture-secret"));
+        #[cfg(windows)]
+        {
+            let raw = std::fs::read(d.path().join("custom-api.dpapi")).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("fixture-secret"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(d.path().join(CUSTOM_API_FILE)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(load(d.path()).unwrap().model, "fixture");
         assert!(!is_custom(d.path()).unwrap());
         select(d.path(), "custom").unwrap();

@@ -98,20 +98,35 @@ pub fn decode_secret(secret: &str, tenant: &str) -> Result<String> {
     };
     String::from_utf8(bytes).context("解密后的密钥不是有效文本")
 }
+#[cfg(windows)]
+pub const CREDENTIALS_FILE: &str = "credentials.dpapi";
+#[cfg(not(windows))]
+pub const CREDENTIALS_FILE: &str = "credentials.json";
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
 pub fn home() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("XJCODE_HOME") {
         let p = PathBuf::from(p);
         ensure!(p.is_absolute(), "XJCODE_HOME 必须是绝对路径");
         return Ok(p);
     }
-    Ok(
-        PathBuf::from(std::env::var_os("USERPROFILE").context("找不到 Windows 用户目录")?)
-            .join(".xjcode"),
-    )
+    Ok(user_home_dir()
+        .context("找不到用户主目录，请设置 XJCODE_HOME")?
+        .join(".xjcode"))
 }
 pub fn mark_home(home: &Path) -> Result<()> {
     ensure!(home.is_absolute(),"XJCODE_HOME 必须是绝对路径");
-    let profile=std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let profile = user_home_dir();
     ensure!(home.parent().is_some() && profile.as_deref()!=Some(home) && !home.components().any(|c|c.as_os_str()==".codex"),"请使用独立的 XJCode 数据目录");
     let may_own=!home.exists() || std::fs::read_dir(home)?.next().is_none() || home.file_name().is_some_and(|n|n==".xjcode");
     if may_own {atomic_write(&home.join(".xjcode-data-owner"),b"XJCode data v1")?;}
@@ -127,19 +142,49 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("无法原子保存 XJCode 文件"))?;
     Ok(())
 }
+pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("无效保存路径")?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .context("无法设置 XJCode 凭据目录权限为 0700")?;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|_| anyhow::anyhow!("无法原子保存 XJCode 凭据文件"))?;
+    Ok(())
+}
 pub fn save_at(home: &Path, c: &Credentials) -> Result<()> {
     mark_home(home)?;
     c.validate()?;
     let mut plain = serde_json::to_vec(c)?;
     let protected = protect(&plain);
     plain.zeroize();
-    atomic_write(&home.join("credentials.dpapi"), &protected?)
+    let mut protected = protected?;
+    let res = atomic_write_secret(&home.join(CREDENTIALS_FILE), &protected);
+    protected.zeroize();
+    res
 }
 pub fn load_at(home: &Path) -> Result<Credentials> {
-    let raw =
-        std::fs::read(home.join("credentials.dpapi")).context("尚未登录，请运行 xjcode login")?;
-    ensure!(raw.len() <= 16384, "凭据文件大小异常");
-    let mut plain = unprotect(&raw)?;
+    let mut raw =
+        std::fs::read(home.join(CREDENTIALS_FILE)).context("尚未登录，请运行 xjcode login")?;
+    if raw.len() > 16384 {
+        raw.zeroize();
+        anyhow::bail!("凭据文件大小异常");
+    }
+    let plain = unprotect(&raw);
+    raw.zeroize();
+    let mut plain = plain?;
     let parsed = serde_json::from_slice::<Credentials>(&plain);
     plain.zeroize();
     let c = parsed.context("凭据文件损坏，请重新登录")?;
@@ -147,7 +192,7 @@ pub fn load_at(home: &Path) -> Result<Credentials> {
     Ok(c)
 }
 pub fn logout_at(home: &Path) -> Result<()> {
-    match std::fs::remove_file(home.join("credentials.dpapi")) {
+    match std::fs::remove_file(home.join(CREDENTIALS_FILE)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
@@ -211,13 +256,22 @@ pub(crate) fn protect(data: &[u8]) -> Result<Vec<u8>> {
 pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
     crypt(data, true)
 }
-#[cfg(not(windows))]
-pub(crate) fn protect(_: &[u8]) -> Result<Vec<u8>> {
-    anyhow::bail!("XJCode 凭据存储仅支持 Windows")
+#[cfg(unix)]
+pub(crate) fn protect(data: &[u8]) -> Result<Vec<u8>> {
+    // On Unix platforms, credentials are protected via 0600 file permissions in atomic_write_secret.
+    Ok(data.to_vec())
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
+}
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn protect(_: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("当前平台暂不支持 XJCode 凭据存储")
+}
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn unprotect(_: &[u8]) -> Result<Vec<u8>> {
-    anyhow::bail!("XJCode 凭据存储仅支持 Windows")
+    anyhow::bail!("当前平台暂不支持 XJCode 凭据存储")
 }
 
 #[cfg(test)]
@@ -289,4 +343,24 @@ mod tests {
         assert_eq!(session.csrf,"csrf-test-secret");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_credentials_roundtrip_and_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let c = Credentials {
+            access_key: "fixture-access".into(),
+            secret: "fixture-secret".into(),
+            account_id: "fixture-account".into(),
+        };
+        save_at(dir.path(), &c).unwrap();
+        let meta = std::fs::metadata(dir.path().join(CREDENTIALS_FILE)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let restored = load_at(dir.path()).unwrap();
+        assert_eq!(restored.access_key, c.access_key);
+        assert_eq!(restored.secret, c.secret);
+        assert_eq!(restored.account_id, c.account_id);
+        logout_at(dir.path()).unwrap();
+        assert!(load_at(dir.path()).is_err());
+    }
 }

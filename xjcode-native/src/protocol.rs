@@ -615,15 +615,31 @@ pub fn render(
     } else {
         instructions.to_owned()
     };
+    #[cfg(windows)]
     let instructions = format!(
         "{instructions}\nWindows 与网页读取：在 Windows PowerShell 中使用兼容语法；读取 UTF-8 文件时显式指定编码。需要 curl 参数时使用 curl.exe，避免把 curl 别名当作原生程序。curl 下载失败时保留错误输出以区分原因；若 Windows 沙箱中的 curl 或 Invoke-WebRequest 报 Schannel / SEC_E_NO_CREDENTIALS (0x8009030e)，且本机有 Node.js，可用其内置 https 或 fetch 下载，保留证书校验，不反复调整同一失败命令或禁用证书验证。网页只有加载入口时，先定位实际数据来源；将大型 HTML/JS 保存到文件，只提取有限长度的相关片段，避免反复输出同一压缩脚本。API 路径应有页面代码或文档依据，不要连续盲猜端点。无法取得任务正文时明确说明，不推测任务内容。运行仿真前先检查所需软件和许可。"
     );
+    #[cfg(not(windows))]
+    let instructions = format!(
+        "{instructions}\nShell 与网页读取：使用当前平台的 POSIX Shell 兼容语法；读取或写出文本文件时使用 UTF-8 编码。curl 下载失败时保留错误输出以区分原因，不反复调整同一失败命令或禁用证书验证。网页只有加载入口时，先定位实际数据来源；将大型 HTML/JS 保存到文件，只提取有限长度的相关片段，避免反复输出同一压缩脚本。API 路径应有页面代码或文档依据，不要连续盲猜端点。无法取得任务正文时明确说明，不推测任务内容。运行仿真前先检查所需软件和许可。"
+    );
+    #[cfg(windows)]
     let instructions = format!(
         "{instructions}\n压缩脚本的单行可能很长，Select-Object -First N 不能限制行长；搜索时按匹配位置截取少量字符。复杂 Node.js 代码先写入 .cjs 文件再运行，避免 PowerShell 嵌套引号导致解析错误。工具结果若标注中间省略，应按关键词或位置补读所需片段。"
     );
+    #[cfg(not(windows))]
+    let instructions = format!(
+        "{instructions}\n压缩脚本的单行可能很长，按行截取不能限制行长；搜索时按匹配位置截取少量字符。复杂脚本先写入文件再运行，避免多层引号转义错误。工具结果若标注中间省略，应按关键词或位置补读所需片段。"
+    );
     let python = std::env::var("XJCODE_PYTHON").ok();
+    #[cfg(windows)]
     let instructions = format!(
         "{instructions}\n执行环境与真实性：普通 Python 解释器路径提示为 {}，需要时仍应核对 Get-Command python 与 py -0p；WindowsApps 中的 python 可能只是应用商店占位程序。命令退出码 1 且无输出时先检查解释器与标准错误，不反复运行同一失败命令。需要专用解释器的软件脚本应使用该软件提供的运行入口，普通 Python 不能代替。外部求解任务应检查作业日志、工作目录、作业名称和许可状态，有软件进程不等于存在冲突；不得自动关闭他人的进程或删除活动锁文件。未实际求解时不得编造求解结果、成功日志、耗时或许可证结论，也不得擅自用随机数据或理论值扰动替代用户要求的真实结果。只有用户明确要求演示数据时才可生成并清楚标注为模拟数据。",
+        python.as_deref().unwrap_or("未自动识别")
+    );
+    #[cfg(not(windows))]
+    let instructions = format!(
+        "{instructions}\n执行环境与真实性：普通 Python 解释器路径提示为 {}，需要时仍应核对 which python3 / python。命令退出码 1 且无输出时先检查解释器与标准错误，不反复运行同一失败命令。需要专用解释器的软件脚本应使用该软件提供的运行入口，普通 Python 不能代替。外部求解任务应检查作业日志、工作目录、作业名称和许可状态，有软件进程不等于存在冲突；不得自动关闭他人的进程或删除活动锁文件。未实际求解时不得编造求解结果、成功日志、耗时或许可证结论，也不得擅自用随机数据或理论值扰动替代用户要求的真实结果。只有用户明确要求演示数据时才可生成并清楚标注为模拟数据。",
         python.as_deref().unwrap_or("未自动识别")
     );
     let instructions = format!(
